@@ -9,7 +9,8 @@ NLOHMANN=$(find /nix/store -maxdepth 5 -name json.hpp -path '*nlohmann*' 2>/dev/
 NLOHMANN_INC=$(dirname "$(dirname "$NLOHMANN")")   # .../include so #include <nlohmann/json.hpp> resolves
 # OpenSSL — the fold VERIFIES signatures (scala_identity.hpp → libcrypto), and always-require means
 # unsigned events are dropped, so the harness must both link crypto AND sign the fixtures first.
-SSL=$(find /nix/store -maxdepth 4 -name libcrypto.so -path '*openssl-3*' 2>/dev/null | head -1 | xargs -r dirname | xargs -r dirname)
+# Prefer the system OpenSSL: a nix one may need a newer glibc than this OS has.
+if [ -f /usr/include/openssl/sha.h ]; then SSL=""; else SSL=$(find /nix/store -maxdepth 4 -name libcrypto.so -path '*openssl-3*' 2>/dev/null | head -1 | xargs -r dirname | xargs -r dirname); fi
 
 echo "== signing fixtures (fold now always requires a signature) =="
 # register.mjs installs a resolver hook: extensionless ./x → ./x.ts, and stubs the Expo modules
