@@ -165,7 +165,7 @@ scala::Event ScalaImpl::mkEvent(const std::string& type, const json& payload, co
     return e;
 }
 void ScalaImpl::publishAndApply(const std::string& calId, const scala::Event& e) {
-    if (m_store->appendEvent(calId, e)) noteChanged(calId);   // persist locally first
+    if (m_store->appendEvent(calId, e)) { noteChanged(calId); m_pace[calId].pacer.changed(nowMs()); }   // persist locally first
     m_sync->sendEvent(calId, scala::eventToJson(e).dump()); // then broadcast (no-op if not syncing)
 }
 // One calendarChanged per calendar per burst (a catch-up can bring hundreds of events at once).
@@ -241,7 +241,7 @@ void ScalaImpl::applyIncoming(const std::string& calId, const std::string& event
     const bool fresh = m_store->appendEvent(calId, e);   // idempotent (dedup by id); the view's poll refolds
     cacheAttachments(e);
     // A waiting invite claim can go out as soon as its member.invite (or the calendar's owner) arrives.
-    if (fresh) { m_lastFresh[calId] = nowMs(); noteChanged(calId); }
+    if (fresh) { m_lastFresh[calId] = nowMs(); noteChanged(calId); m_pace[calId].pacer.changed(nowMs()); }
     if (fresh && (e.type == scala::ET::MEMBER_INVITE || e.type == scala::ET::CAL_META))
         onLoop([this, calId] { tryClaims(calId); });              // ADR 0017: pull+pin any attachment CID we lack → we now serve it too
 }
@@ -252,13 +252,28 @@ void ScalaImpl::applyIncoming(const std::string& calId, const std::string& event
 // Range-Based Set Reconciliation (logos-sync ADR 0004): only the id-exact delta is
 // transferred and every message is single-segment, so there's no whole-log serve
 // and no flood throttle to add — the exchange self-terminates on convergence.
+// Replies are addressed to the asker (loam-sync ADR 0021); a peer's matching round counts as ours,
+// and when several holders answer one round each event is asked for and served once.
 void ScalaImpl::onSyncReq(const std::string& calId, const json& msg) {
     auto step = logos_sync::catchup::respond(m_store->log(calId), msg, m_identity);
+    const long long now = nowMs();
+    Pace& p = m_pace[calId];
+    if (logos_sync::catchup::isRoot(msg) && msg.value("from", std::string()) != m_identity) {
+        if (step.replies.empty() && step.serve.empty()) p.pacer.heardSame(); else p.pacer.heardDifferent(msg, now);
+    }
     for (const auto& ev : step.serve)                              // the missing events, exactly
-        m_sync->sendEvent(calId, scala::eventToJson(ev).dump());
-    for (const auto& r : step.replies)                            // fp/ids/need range replies
+        if (p.served.fresh(ev.id, now)) m_sync->sendEvent(calId, scala::eventToJson(ev).dump());
+    for (auto r : step.replies) {                                  // fp/ids/need range replies
+        if (r.value("t", std::string()) == "need") {
+            json ids = json::array();
+            for (const auto& x : r["ids"]) if (p.asked.fresh(x.get<std::string>(), now)) ids.push_back(x);
+            if (ids.empty()) continue;
+            r["ids"] = ids;
+        }
         m_sync->sendEvent(calId, scala::eventToJson(mkEvent(scala::ET::SYNC_REQ, r)).dump());
+    }
 }
+void ScalaImpl::paceReset(const std::string& calId) { m_pace[calId].pacer.reset(nowMs()); }
 
 // Kick off catch-up: publish the initial reconciliation message (a bounded set of
 // range fingerprints over what we hold). A fresh calendar sends an empty-set
@@ -320,7 +335,7 @@ void ScalaImpl::onContextReady() {
             // Basecamp restart — that restart-to-sync was the gap. This fires off the loam_core status
             // string, so it works even if m_sync->ready() is stale; sendSyncReq no-ops if we still can't
             // send, so repeating it is safe.
-            for (const auto& c : m_store->calendars()) sendSyncReq(c.id);
+            for (const auto& c : m_store->calendars()) { sendSyncReq(c.id); paceReset(c.id); }
         });
         modules().loam_core.startAsync(cfg, [](std::string err) {
             if (!err.empty()) fprintf(stderr, "[scala] loam_core.start: %s\n", err.c_str());
@@ -373,7 +388,8 @@ void ScalaImpl::onContextReady() {
           /*onReady*/ [this]{
               // Node connected: ask peers what we're missing. No blind whole-log
               // seed anymore — peers pull the delta via SYNC_REQ (logos-sync ADR 0003).
-              for (const auto& c : m_store->calendars()) sendSyncReq(c.id);
+              // The paced rounds that follow (7-15 s, then doubling) cover the mesh still forming.
+              for (const auto& c : m_store->calendars()) { sendSyncReq(c.id); paceReset(c.id); }
           },
           /*setStatus*/ [this](const std::string& s) { m_deliveryStatus = s; });
 
@@ -390,31 +406,24 @@ void ScalaImpl::onContextReady() {
     // the same instant, so loam_core never started and storage never came up. See startModules().
     QTimer::singleShot(kStartDelayMs, [this] { startModules(); });
 
-    // Catch-up retry: start() finishes BEFORE the gossip mesh has peers (~10s to
-    // form) and before the async subscribe/channel-join land, so a single SYNC_REQ
-    // at onReady races into the void (this was the "history never arrives" bug).
-    // Re-request at 3/10/25s (logos-sync ADR 0004). QTimers created here fire on the
-    // module's event-loop thread; sendSyncReq is a no-op until the node is ready.
-    for (int ms : {3000, 10000, 25000})
-        QTimer::singleShot(ms, [this]{
-            if (m_sync)   // no ready() gate: sendSyncReq self-no-ops if the node can't send yet, and a
-                for (const auto& c : m_store->calendars()) sendSyncReq(c.id);   // stale ready() must not suppress catch-up
-        });
-
-    // PERIODIC catch-up (parity with qaku_core's m_hubTimer): the 3/10/25s ladder only covers
-    // mesh warm-up. A message dropped AFTER that window (and outside a join) was never re-reconciled
-    // until a restart — the reliability gap. Re-request the RBSR delta for every calendar every 30s
-    // so drops recover on their own. sendSyncReq is a bounded fp frame (no whole-log flood).
+    // PACED catch-up (loam-sync ADR 0021): every calendar decides for itself when it needs a round —
+    // 7-15 s after connecting or joining, then doubling up to 10 min while nothing happens, shorter
+    // again when an event arrives or a peer disagrees. Under RLN every message comes out of one budget
+    // per node; a fixed 30 s round per calendar spent it on silence. sendSyncReq self-no-ops if the
+    // node can't send yet (no ready() gate: a stale ready() must not stop catch-up).
     if (!m_resyncTimer) {
         m_resyncTimer = new QTimer();
         QObject::connect(m_resyncTimer, &QTimer::timeout, m_resyncTimer, [this]{
-            if (m_sync)   // no ready() gate (see the ladder above): a stale ready() must not stop the 30s re-serve
-                for (const auto& c : m_store->calendars()) sendSyncReq(c.id);
+            const long long now = nowMs();
+            if (m_sync)
+                for (const auto& c : m_store->calendars())
+                    if (m_pace[c.id].pacer.due(now, m_store->log(c.id).empty())) sendSyncReq(c.id);
+            if (++m_tick % 6) return;   // the rest every 30 s, as before
             retryCacheFetches();
             if (!m_hdQueue.empty()) pumpHd();   // writes waiting for Loam (locked / no answer)
             tryClaims("");
         });
-        m_resyncTimer->start(30000);
+        m_resyncTimer->start(5000);
     }
 
 
@@ -983,6 +992,7 @@ bool ScalaImpl::joinSharedCalendar(const std::string& calendarId, const std::str
     m_store->upsertCalendar({ calendarId, encryptionKey, "", "" });
     m_sync->startSync(calendarId, encryptionKey);
     sendSyncReq(calendarId);   // just joined an existing calendar → pull its history
+    paceReset(calendarId);
     return true;
 }
 std::string ScalaImpl::getSyncStatus(const std::string& calendarId) {
@@ -1025,6 +1035,7 @@ bool ScalaImpl::handleShareLink(const std::string& link, const std::string& iden
         kvJsonSet("inv:claims", claims);
     }
     sendSyncReq(id);   // just joined → pull history
+    paceReset(id);
     if (!j.inv.empty()) tryClaims(id);
     return true;
 }

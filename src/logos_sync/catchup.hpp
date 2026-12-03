@@ -25,6 +25,10 @@
 //   message "need" { t, from, ids:[id…] }
 //       "serve me exactly these events."
 //
+// Every reply also carries `to`, the peer it answers; a frame addressed to somebody
+// else is ignored (docs/adr/0021). A round-opening fp has no `to`: it asks everyone.
+// Peers older than that ignore the field and behave as before.
+//
 // respond(myEvents, msg) is a PURE step of the state machine: given an incoming
 // message and my set, it returns the reply messages to publish and the events to
 // serve. The app publishes them (sealed, over logos-transport), rate-limited, and
@@ -127,7 +131,7 @@ inline bool frameWellFormed(const json& m) {
         for (const auto& x : m[k]) if (!x.is_string()) return false;
         return true;
     };
-    if (!m.contains("t") || !m["t"].is_string() || !optStr("from") || !optStr("lo") || !optStr("hi")) return false;
+    if (!m.contains("t") || !m["t"].is_string() || !optStr("from") || !optStr("to") || !optStr("lo") || !optStr("hi")) return false;
     const std::string t = m["t"].get<std::string>();
     if (t == "fp") {
         if (!strArray("fps") || !strArray("bounds")) return false;
@@ -143,7 +147,9 @@ inline Step respond(const std::vector<Event>& myEvents, const json& msg,
     Step step;
     if (!frameWellFormed(msg)) return step;
     if (msg.value("from", std::string()) == me) return step;   // ignore our own echo
+    if (msg.contains("to") && msg["to"].get<std::string>() != me) return step;   // for someone else
     const std::string t = msg.value("t", std::string());
+    const std::string asker = msg.value("from", std::string());
 
     std::map<std::string, const Event*> byId;
     for (const auto& e : myEvents) byId[e.id] = &e;
@@ -195,7 +201,13 @@ inline Step respond(const std::vector<Event>& myEvents, const json& msg,
             if (it != byId.end()) step.serve.push_back(*it->second);
         }
     }
+    if (!asker.empty()) for (auto& r : step.replies) r["to"] = asker;
     return step;
+}
+
+// True for the fp that opens a round (the whole range, to everyone), not a sub-range reply.
+inline bool isRoot(const json& m) {
+    return frameWellFormed(m) && m["t"] == "fp" && !m.contains("lo") && !m.contains("hi") && !m.contains("to");
 }
 
 } // namespace catchup
