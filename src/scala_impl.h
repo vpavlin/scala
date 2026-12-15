@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "scala_engine.hpp"
+#include "logos_sync/pace.hpp"
+#include <map>
 #include "scala_identity.hpp"  // per-device secp256k1 signing identity
 #include <logos_module_context.h>  // LogosModuleContext base + logos_events: + modules()
 
@@ -336,6 +338,8 @@ private:
     // (~2-4 min after its Storage starts), so the first fetch often finds no provider. Retry each
     // missing CID every minute for 30 min. cid -> {first seen ms, last try ms}.
     std::map<std::string, std::pair<long long, long long>> m_cacheRetry;
+    std::set<std::string> m_existsInFlight;          // storageHasAsync: one exists() per CID at a time
+    void storageHasAsync(const std::string& cid, std::function<void(bool)> cb);
     bool m_cacheSwept = false;   // one pass over stored events after start: re-queue attachments we lack
     void retryCacheFetches();  // cache-on-see: fetch any attachment CID we lack → become a provider
     struct PendingUp { std::string calId, name, mime, blobId, tmpPath; long long size = 0; long long since = 0; };
@@ -362,7 +366,14 @@ private:
     void finishDownload(const std::string& calId, const std::string& ref, const std::string& json);
     // ── catch-up (qaku SYNC_REQ + seed) ──────────────────────────────────────
     void onSyncReq(const std::string& calId, const nlohmann::json& req);  // serve ONLY the delta a peer lacks (logos_sync catch-up)
-    void sendSyncReq(const std::string& calId);   // publish our id-summary so peers serve our gap (on join/connect + retries)
+    void sendSyncReq(const std::string& calId);   // publish our id-summary so peers serve our gap (on join/connect + when paced)
+    // When each calendar opens a catch-up round, and events asked for / served a moment ago (loam-sync ADR 0021).
+    // nonEmpty: the log is known to hold events. A log never shrinks back to empty, and reading one
+    // means parsing the whole file, so the 5 s tick reads only logs not yet known to hold events.
+    struct Pace { logos_sync::catchup::Pacer pacer; logos_sync::catchup::Recent asked, served; bool nonEmpty = false; };
+    std::map<std::string, Pace> m_pace;
+    void paceReset(const std::string& calId);
+    int m_tick = 0;
     std::map<std::string, long long> m_lastServe; // per-calendar rate-limit for the SYNC_REQ response
     // Idempotently (re)attempt the delivery bootstrap. Called from onContextReady
     // AND lazily from the polled read methods (kym self-drive pattern) so the node

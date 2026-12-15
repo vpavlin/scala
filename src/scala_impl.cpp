@@ -165,7 +165,7 @@ scala::Event ScalaImpl::mkEvent(const std::string& type, const json& payload, co
     return e;
 }
 void ScalaImpl::publishAndApply(const std::string& calId, const scala::Event& e) {
-    if (m_store->appendEvent(calId, e)) noteChanged(calId);   // persist locally first
+    if (m_store->appendEvent(calId, e)) { noteChanged(calId); Pace& p = m_pace[calId]; p.nonEmpty = true; p.pacer.changed(nowMs()); }   // persist locally first
     m_sync->sendEvent(calId, scala::eventToJson(e).dump()); // then broadcast (no-op if not syncing)
 }
 // One calendarChanged per calendar per burst (a catch-up can bring hundreds of events at once).
@@ -241,7 +241,7 @@ void ScalaImpl::applyIncoming(const std::string& calId, const std::string& event
     const bool fresh = m_store->appendEvent(calId, e);   // idempotent (dedup by id); the view's poll refolds
     cacheAttachments(e);
     // A waiting invite claim can go out as soon as its member.invite (or the calendar's owner) arrives.
-    if (fresh) { m_lastFresh[calId] = nowMs(); noteChanged(calId); }
+    if (fresh) { m_lastFresh[calId] = nowMs(); noteChanged(calId); Pace& p = m_pace[calId]; p.nonEmpty = true; p.pacer.changed(nowMs()); }
     if (fresh && (e.type == scala::ET::MEMBER_INVITE || e.type == scala::ET::CAL_META))
         onLoop([this, calId] { tryClaims(calId); });              // ADR 0017: pull+pin any attachment CID we lack → we now serve it too
 }
@@ -252,13 +252,28 @@ void ScalaImpl::applyIncoming(const std::string& calId, const std::string& event
 // Range-Based Set Reconciliation (logos-sync ADR 0004): only the id-exact delta is
 // transferred and every message is single-segment, so there's no whole-log serve
 // and no flood throttle to add — the exchange self-terminates on convergence.
+// Replies are addressed to the asker (loam-sync ADR 0021); a peer's matching round counts as ours,
+// and when several holders answer one round each event is asked for and served once.
 void ScalaImpl::onSyncReq(const std::string& calId, const json& msg) {
     auto step = logos_sync::catchup::respond(m_store->log(calId), msg, m_identity);
+    const long long now = nowMs();
+    Pace& p = m_pace[calId];
+    if (logos_sync::catchup::isRoot(msg) && msg.value("from", std::string()) != m_identity) {
+        if (step.replies.empty() && step.serve.empty()) p.pacer.heardSame(); else p.pacer.heardDifferent(msg, now);
+    }
     for (const auto& ev : step.serve)                              // the missing events, exactly
-        m_sync->sendEvent(calId, scala::eventToJson(ev).dump());
-    for (const auto& r : step.replies)                            // fp/ids/need range replies
+        if (p.served.fresh(ev.id, now)) m_sync->sendEvent(calId, scala::eventToJson(ev).dump());
+    for (auto r : step.replies) {                                  // fp/ids/need range replies
+        if (r.value("t", std::string()) == "need") {
+            json ids = json::array();
+            for (const auto& x : r["ids"]) if (p.asked.fresh(x.get<std::string>(), now)) ids.push_back(x);
+            if (ids.empty()) continue;
+            r["ids"] = ids;
+        }
         m_sync->sendEvent(calId, scala::eventToJson(mkEvent(scala::ET::SYNC_REQ, r)).dump());
+    }
 }
+void ScalaImpl::paceReset(const std::string& calId) { m_pace[calId].pacer.reset(nowMs()); }
 
 // Kick off catch-up: publish the initial reconciliation message (a bounded set of
 // range fingerprints over what we hold). A fresh calendar sends an empty-set
@@ -320,7 +335,7 @@ void ScalaImpl::onContextReady() {
             // Basecamp restart — that restart-to-sync was the gap. This fires off the loam_core status
             // string, so it works even if m_sync->ready() is stale; sendSyncReq no-ops if we still can't
             // send, so repeating it is safe.
-            for (const auto& c : m_store->calendars()) sendSyncReq(c.id);
+            for (const auto& c : m_store->calendars()) { sendSyncReq(c.id); paceReset(c.id); }
         });
         modules().loam_core.startAsync(cfg, [](std::string err) {
             if (!err.empty()) fprintf(stderr, "[scala] loam_core.start: %s\n", err.c_str());
@@ -373,7 +388,8 @@ void ScalaImpl::onContextReady() {
           /*onReady*/ [this]{
               // Node connected: ask peers what we're missing. No blind whole-log
               // seed anymore — peers pull the delta via SYNC_REQ (logos-sync ADR 0003).
-              for (const auto& c : m_store->calendars()) sendSyncReq(c.id);
+              // The paced rounds that follow (7-15 s, then doubling) cover the mesh still forming.
+              for (const auto& c : m_store->calendars()) { sendSyncReq(c.id); paceReset(c.id); }
           },
           /*setStatus*/ [this](const std::string& s) { m_deliveryStatus = s; });
 
@@ -390,31 +406,27 @@ void ScalaImpl::onContextReady() {
     // the same instant, so loam_core never started and storage never came up. See startModules().
     QTimer::singleShot(kStartDelayMs, [this] { startModules(); });
 
-    // Catch-up retry: start() finishes BEFORE the gossip mesh has peers (~10s to
-    // form) and before the async subscribe/channel-join land, so a single SYNC_REQ
-    // at onReady races into the void (this was the "history never arrives" bug).
-    // Re-request at 3/10/25s (logos-sync ADR 0004). QTimers created here fire on the
-    // module's event-loop thread; sendSyncReq is a no-op until the node is ready.
-    for (int ms : {3000, 10000, 25000})
-        QTimer::singleShot(ms, [this]{
-            if (m_sync)   // no ready() gate: sendSyncReq self-no-ops if the node can't send yet, and a
-                for (const auto& c : m_store->calendars()) sendSyncReq(c.id);   // stale ready() must not suppress catch-up
-        });
-
-    // PERIODIC catch-up (parity with qaku_core's m_hubTimer): the 3/10/25s ladder only covers
-    // mesh warm-up. A message dropped AFTER that window (and outside a join) was never re-reconciled
-    // until a restart — the reliability gap. Re-request the RBSR delta for every calendar every 30s
-    // so drops recover on their own. sendSyncReq is a bounded fp frame (no whole-log flood).
+    // PACED catch-up (loam-sync ADR 0021): every calendar decides for itself when it needs a round —
+    // 7-15 s after connecting or joining, then doubling up to 10 min while nothing happens, shorter
+    // again when an event arrives or a peer disagrees. Under RLN every message comes out of one budget
+    // per node; a fixed 30 s round per calendar spent it on silence. sendSyncReq self-no-ops if the
+    // node can't send yet (no ready() gate: a stale ready() must not stop catch-up).
     if (!m_resyncTimer) {
         m_resyncTimer = new QTimer();
         QObject::connect(m_resyncTimer, &QTimer::timeout, m_resyncTimer, [this]{
-            if (m_sync)   // no ready() gate (see the ladder above): a stale ready() must not stop the 30s re-serve
-                for (const auto& c : m_store->calendars()) sendSyncReq(c.id);
+            const long long now = nowMs();
+            if (m_sync)
+                for (const auto& c : m_store->calendars()) {
+                    Pace& p = m_pace[c.id];
+                    if (!p.nonEmpty) p.nonEmpty = !m_store->log(c.id).empty();
+                    if (p.pacer.due(now, !p.nonEmpty)) sendSyncReq(c.id);
+                }
+            if (++m_tick % 6) return;   // the rest every 30 s, as before
             retryCacheFetches();
             if (!m_hdQueue.empty()) pumpHd();   // writes waiting for Loam (locked / no answer)
             tryClaims("");
         });
-        m_resyncTimer->start(30000);
+        m_resyncTimer->start(5000);
     }
 
 
@@ -460,7 +472,7 @@ void ScalaImpl::ensureDelivery() { if (m_sync) m_sync->bootstrap(); }
 // ── identity ─────────────────────────────────────────────────────────────────
 // Keep in sync with metadata.json "version". The view compares this to the minimum it needs and
 // shows an "update the scala core" banner if the core is older (or lacks this method entirely).
-std::string ScalaImpl::coreVersion() const { return "0.12.7"; }
+std::string ScalaImpl::coreVersion() const { return "0.13.1"; }
 std::string ScalaImpl::getIdentity() const { return m_identity; }
 void ScalaImpl::setIdentity(const std::string& pubkeyHex) {
     if (m_identity != pubkeyHex) { m_identity = pubkeyHex; m_store->kvSet("identity", m_identity); identityChanged(); }
@@ -656,7 +668,7 @@ std::string ScalaImpl::listAllEvents() {
     return out.dump();
 }
 bool ScalaImpl::deleteCalendar(const std::string& id) {
-    m_sync->stopSync(id); m_store->removeCalendar(id);
+    m_sync->stopSync(id); m_store->removeCalendar(id); m_pace.erase(id);
     for (const char* k : {"hd:bindings", "hd:addr", "inv:privs", "inv:claims"}) {
         json j = kvJson(k); if (j.contains(id)) { j.erase(id); kvJsonSet(k, j); }
     }
@@ -983,6 +995,7 @@ bool ScalaImpl::joinSharedCalendar(const std::string& calendarId, const std::str
     m_store->upsertCalendar({ calendarId, encryptionKey, "", "" });
     m_sync->startSync(calendarId, encryptionKey);
     sendSyncReq(calendarId);   // just joined an existing calendar → pull its history
+    paceReset(calendarId);
     return true;
 }
 std::string ScalaImpl::getSyncStatus(const std::string& calendarId) {
@@ -1025,6 +1038,7 @@ bool ScalaImpl::handleShareLink(const std::string& link, const std::string& iden
         kvJsonSet("inv:claims", claims);
     }
     sendSyncReq(id);   // just joined → pull history
+    paceReset(id);
     if (!j.inv.empty()) tryClaims(id);
     return true;
 }
@@ -1703,19 +1717,37 @@ void ScalaImpl::cacheAttachments(const scala::Event& e) {
         if (!a.is_object()) continue;
         std::string cid = scala::sv(a, "storageCid");
         if (cid.empty()) continue;
-        try {
-            StdLogosResult ex = modules().storage_module.exists(cid);
-            bool have = ex.success && ((ex.value.is_boolean() && ex.value.get<bool>()) || (ex.value.is_string() && ex.value.get<std::string>() == "true"));
-            if (!have) {
-                // storage_module >= 3.0 fetch() waits up to 30 s for the manifest — longer than the
-                // 20 s IPC timeout — so it must never be a synchronous call. isPrivate=false,
-                // advertise=true: we become a provider for it.
-                modules().storage_module.fetchAsyncResult(cid, false, true, [](logos::AsyncResult<StdLogosResult>) {}, kStorageCallTimeoutMs);
-                if (!m_cacheRetry.count(cid) && m_cacheRetry.size() < 500)
-                    m_cacheRetry[cid] = { nowMs(), nowMs() };
-            }
-        } catch (...) { /* best-effort caching */ }
+        storageHasAsync(cid, [this, cid](bool have) {
+            if (have) return;
+            // storage_module >= 3.0 fetch() waits up to 30 s for the manifest — longer than the
+            // 20 s IPC timeout — so it must never be a synchronous call. isPrivate=false,
+            // advertise=true: we become a provider for it.
+            try { modules().storage_module.fetchAsyncResult(cid, false, true, [](logos::AsyncResult<StdLogosResult>) {}, kStorageCallTimeoutMs); } catch (...) {}
+            if (!m_cacheRetry.count(cid) && m_cacheRetry.size() < 500)
+                m_cacheRetry[cid] = { nowMs(), nowMs() };
+        });
     }
+}
+
+// exists(cid) WITHOUT blocking this module: storage_module serves one request at a time, and while it
+// is stuck on a fetch (an unfetchable CID waits out its manifest timeout) a synchronous exists() hit
+// the 20 s IPC timeout on our event loop — so every call the view made meanwhile timed out too and the
+// calendars vanished from the sidebar. One check per CID in flight; cb runs on our event loop.
+void ScalaImpl::storageHasAsync(const std::string& cid, std::function<void(bool)> cb) {
+    if (m_existsInFlight.count(cid)) return;
+    m_existsInFlight.insert(cid);
+    try {
+        modules().storage_module.existsAsyncResult(cid, [this, cid, cb](logos::AsyncResult<StdLogosResult> ar) {
+            const bool ok = ar.ok();
+            const StdLogosResult ex = ok ? ar.value : StdLogosResult{};
+            onLoop([this, cid, cb, ok, ex] {
+                m_existsInFlight.erase(cid);
+                if (!ok) return;   // timed out / storage busy: decide on a later tick
+                cb(ex.success && ((ex.value.is_boolean() && ex.value.get<bool>()) ||
+                                  (ex.value.is_string() && ex.value.get<std::string>() == "true")));
+            });
+        }, kStorageCallTimeoutMs);
+    } catch (...) { m_existsInFlight.erase(cid); }
 }
 
 // Runs on the 30 s resync tick. fetch() has no completion event, so success is observed as exists().
@@ -1727,21 +1759,23 @@ void ScalaImpl::retryCacheFetches() {
             for (const auto& e : m_store->log(c.id)) cacheAttachments(e);
     }
     const long long now = nowMs();
+    std::vector<std::string> due;
     for (auto it = m_cacheRetry.begin(); it != m_cacheRetry.end();) {
-        const std::string cid = it->first;
         if (now - it->second.first > 30 * 60 * 1000) { it = m_cacheRetry.erase(it); continue; }
-        bool have = false;
-        try {
-            StdLogosResult ex = modules().storage_module.exists(cid);
-            have = ex.success && ((ex.value.is_boolean() && ex.value.get<bool>()) || (ex.value.is_string() && ex.value.get<std::string>() == "true"));
-        } catch (...) {}
-        if (have) { it = m_cacheRetry.erase(it); continue; }
-        if (now - it->second.second >= 60000) {
-            it->second.second = now;
-            try { modules().storage_module.fetchAsyncResult(cid, false, true, [](logos::AsyncResult<StdLogosResult>) {}, kStorageCallTimeoutMs); } catch (...) {}
-        }
+        due.push_back(it->first);
         ++it;
     }
+    for (const auto& cid : due)
+        storageHasAsync(cid, [this, cid](bool have) {
+            auto it = m_cacheRetry.find(cid);
+            if (it == m_cacheRetry.end()) return;
+            if (have) { m_cacheRetry.erase(it); return; }
+            const long long t = nowMs();
+            if (t - it->second.second >= 60000) {
+                it->second.second = t;
+                try { modules().storage_module.fetchAsyncResult(cid, false, true, [](logos::AsyncResult<StdLogosResult>) {}, kStorageCallTimeoutMs); } catch (...) {}
+            }
+        });
 }
 
 std::string ScalaImpl::downloadAttachment(const std::string& calendarId, const std::string& cid,

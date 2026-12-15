@@ -176,12 +176,9 @@ public:
             cfg["preset"] = m_cfg.preset;            // logos.test → cluster 2
             cfg["relay"] = true;
             cfg["logLevel"] = m_cfg.logLevel;
-            cfg["entryNodes"] = LogosMap::array({
-                "/dns4/node-01.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmQ9X2xDfPG3uL77V9piYDhjq14JhKCtcmNYsTMKNqrKCj",
-                "/dns4/node-02.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmB8NYprrfQrgWVzsJtYWkfjsXbmJEGNMG6othXsQ53BwG",
-                "/dns4/node-01.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmF8WtwGPmeGHgYAX2277jHgy5cW9F7zsB8EqUjBZQAZQ3",
-                "/dns4/node-02.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmUuXhUW9bdJpzN1kfDziFiUZo4bszTk66cvr7uuyCHXR7"
-            });
+            // No pinned entry nodes: loam_core (>= 0.8.1) knows the fleet's current ones. The
+            // logos.test node keys were rotated on 2026-11-27 and every pinned copy went stale.
+            for (const auto& n : m_cfg.entryNodes) cfg["entryNodes"].push_back(n);
         }
         const std::string cfgStr = cfg.dump();
         fprintf(stderr, "logos_transport bootstrap cfg=%s\n", cfgStr.c_str());
