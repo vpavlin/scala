@@ -6,7 +6,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 NLOHMANN=$(find /nix/store -maxdepth 5 -name json.hpp -path '*nlohmann*' 2>/dev/null | head -1)
 NLOHMANN_INC=$(dirname "$(dirname "$NLOHMANN")")
-SSL=$(find /nix/store -maxdepth 4 -name libcrypto.so -path '*openssl-3*' 2>/dev/null | head -1 | xargs -r dirname | xargs -r dirname)
+# Prefer the system OpenSSL: a nix one may need a newer glibc than this OS has.
+if [ -f /usr/include/openssl/sha.h ]; then SSL=""; else SSL=$(find /nix/store -maxdepth 4 -name libcrypto.so -path '*openssl-3*' 2>/dev/null | head -1 | xargs -r dirname | xargs -r dirname); fi
 export INV_ADDRS=$(node --experimental-strip-types --import ./register.mjs sign_invites.mjs invites.src.json invites.json 2>/dev/null)
 g++ -std=c++17 -I"$NLOHMANN_INC" ${SSL:+-I"$SSL/include" -L"$SSL/lib" -Wl,-rpath,"$SSL/lib"} -Wno-deprecated-declarations fold_cpp.cpp -o fold_cpp -lcrypto
 export INV_CPP=$(./fold_cpp < invites.json)
