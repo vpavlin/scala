@@ -23,7 +23,8 @@ struct PaceConfig {
 
 class Pacer {
 public:
-    explicit Pacer(PaceConfig cfg = {}, std::function<double()> rnd = {}) : c_(cfg), rnd_(std::move(rnd)) {
+    Pacer() : Pacer(PaceConfig{}) {}
+    explicit Pacer(PaceConfig cfg, std::function<double()> rnd = {}) : c_(cfg), rnd_(std::move(rnd)) {
         if (!rnd_) rnd_ = [] {
             static thread_local std::mt19937_64 g{std::random_device{}()};
             return std::uniform_real_distribution<double>(0.0, 1.0)(g);
@@ -87,7 +88,8 @@ private:
 // several peers answered one round.
 class Recent {
 public:
-    explicit Recent(int64_t ttlMs = 10000) : ttl_(ttlMs) {}
+    Recent() : Recent(10000) {}
+    explicit Recent(int64_t ttlMs) : ttl_(ttlMs) {}
     bool fresh(const std::string& id, int64_t now) {
         for (auto it = at_.begin(); it != at_.end();)
             it = (now - it->second >= ttl_ || now < it->second) ? at_.erase(it) : std::next(it);

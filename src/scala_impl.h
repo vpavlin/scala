@@ -368,7 +368,9 @@ private:
     void onSyncReq(const std::string& calId, const nlohmann::json& req);  // serve ONLY the delta a peer lacks (logos_sync catch-up)
     void sendSyncReq(const std::string& calId);   // publish our id-summary so peers serve our gap (on join/connect + when paced)
     // When each calendar opens a catch-up round, and events asked for / served a moment ago (loam-sync ADR 0021).
-    struct Pace { logos_sync::catchup::Pacer pacer; logos_sync::catchup::Recent asked, served; };
+    // nonEmpty: the log is known to hold events. A log never shrinks back to empty, and reading one
+    // means parsing the whole file, so the 5 s tick reads only logs not yet known to hold events.
+    struct Pace { logos_sync::catchup::Pacer pacer; logos_sync::catchup::Recent asked, served; bool nonEmpty = false; };
     std::map<std::string, Pace> m_pace;
     void paceReset(const std::string& calId);
     int m_tick = 0;

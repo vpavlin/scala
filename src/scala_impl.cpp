@@ -165,7 +165,7 @@ scala::Event ScalaImpl::mkEvent(const std::string& type, const json& payload, co
     return e;
 }
 void ScalaImpl::publishAndApply(const std::string& calId, const scala::Event& e) {
-    if (m_store->appendEvent(calId, e)) { noteChanged(calId); m_pace[calId].pacer.changed(nowMs()); }   // persist locally first
+    if (m_store->appendEvent(calId, e)) { noteChanged(calId); Pace& p = m_pace[calId]; p.nonEmpty = true; p.pacer.changed(nowMs()); }   // persist locally first
     m_sync->sendEvent(calId, scala::eventToJson(e).dump()); // then broadcast (no-op if not syncing)
 }
 // One calendarChanged per calendar per burst (a catch-up can bring hundreds of events at once).
@@ -241,7 +241,7 @@ void ScalaImpl::applyIncoming(const std::string& calId, const std::string& event
     const bool fresh = m_store->appendEvent(calId, e);   // idempotent (dedup by id); the view's poll refolds
     cacheAttachments(e);
     // A waiting invite claim can go out as soon as its member.invite (or the calendar's owner) arrives.
-    if (fresh) { m_lastFresh[calId] = nowMs(); noteChanged(calId); m_pace[calId].pacer.changed(nowMs()); }
+    if (fresh) { m_lastFresh[calId] = nowMs(); noteChanged(calId); Pace& p = m_pace[calId]; p.nonEmpty = true; p.pacer.changed(nowMs()); }
     if (fresh && (e.type == scala::ET::MEMBER_INVITE || e.type == scala::ET::CAL_META))
         onLoop([this, calId] { tryClaims(calId); });              // ADR 0017: pull+pin any attachment CID we lack → we now serve it too
 }
@@ -416,8 +416,11 @@ void ScalaImpl::onContextReady() {
         QObject::connect(m_resyncTimer, &QTimer::timeout, m_resyncTimer, [this]{
             const long long now = nowMs();
             if (m_sync)
-                for (const auto& c : m_store->calendars())
-                    if (m_pace[c.id].pacer.due(now, m_store->log(c.id).empty())) sendSyncReq(c.id);
+                for (const auto& c : m_store->calendars()) {
+                    Pace& p = m_pace[c.id];
+                    if (!p.nonEmpty) p.nonEmpty = !m_store->log(c.id).empty();
+                    if (p.pacer.due(now, !p.nonEmpty)) sendSyncReq(c.id);
+                }
             if (++m_tick % 6) return;   // the rest every 30 s, as before
             retryCacheFetches();
             if (!m_hdQueue.empty()) pumpHd();   // writes waiting for Loam (locked / no answer)
@@ -469,7 +472,7 @@ void ScalaImpl::ensureDelivery() { if (m_sync) m_sync->bootstrap(); }
 // ── identity ─────────────────────────────────────────────────────────────────
 // Keep in sync with metadata.json "version". The view compares this to the minimum it needs and
 // shows an "update the scala core" banner if the core is older (or lacks this method entirely).
-std::string ScalaImpl::coreVersion() const { return "0.12.8"; }
+std::string ScalaImpl::coreVersion() const { return "0.13.1"; }
 std::string ScalaImpl::getIdentity() const { return m_identity; }
 void ScalaImpl::setIdentity(const std::string& pubkeyHex) {
     if (m_identity != pubkeyHex) { m_identity = pubkeyHex; m_store->kvSet("identity", m_identity); identityChanged(); }
@@ -665,7 +668,7 @@ std::string ScalaImpl::listAllEvents() {
     return out.dump();
 }
 bool ScalaImpl::deleteCalendar(const std::string& id) {
-    m_sync->stopSync(id); m_store->removeCalendar(id);
+    m_sync->stopSync(id); m_store->removeCalendar(id); m_pace.erase(id);
     for (const char* k : {"hd:bindings", "hd:addr", "inv:privs", "inv:claims"}) {
         json j = kvJson(k); if (j.contains(id)) { j.erase(id); kvJsonSet(k, j); }
     }
